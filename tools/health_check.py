@@ -64,10 +64,41 @@ DISK_THRESHOLD_CRITICAL = 90
 MEMORY_THRESHOLD_WARNING = 80
 MEMORY_THRESHOLD_CRITICAL = 90
 
+DEFAULT_MAX_RETRIES = 3
+DEFAULT_BASE_DELAY = 1.0
+
+TRANSIENT_EXCEPTIONS = (socket.timeout, OSError, ConnectionError)
+
+
+# ---------------------------------------------------------------------------
+# RETRY / BACKOFF
+# ---------------------------------------------------------------------------
+
+
+def retry_on_transient(max_retries: int = DEFAULT_MAX_RETRIES, base_delay: float = DEFAULT_BASE_DELAY):
+    """Decorator that retries a health check function on transient failures with exponential backoff."""
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            last_exception = None
+            for attempt in range(max_retries):
+                try:
+                    return func(*args, **kwargs)
+                except TRANSIENT_EXCEPTIONS as e:
+                    last_exception = e
+                    if attempt < max_retries - 1:
+                        time.sleep(base_delay * (2 ** attempt))
+            return "CRITICAL", f"Failed after {max_retries} retries: {last_exception}", 0
+        wrapper.__name__ = func.__name__
+        wrapper.__doc__ = func.__doc__
+        return wrapper
+    return decorator
+
+
 # ---------------------------------------------------------------------------
 # CHECK FUNCTIONS
 # ---------------------------------------------------------------------------
 
+@retry_on_transient()
 def check_http_service(host: str, port: int, path: str, timeout: int) -> Tuple[str, str, int]:
     import http.client
     try:
@@ -89,10 +120,13 @@ def check_http_service(host: str, port: int, path: str, timeout: int) -> Tuple[s
             detail = f"HTTP {status}: {body[:100]}"
 
         return result, detail, status
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "CRITICAL", str(e), 0
 
 
+@retry_on_transient()
 def check_tcp_port(host: str, port: int, timeout: int) -> Tuple[str, str, float]:
     try:
         start = time.time()
@@ -100,14 +134,13 @@ def check_tcp_port(host: str, port: int, timeout: int) -> Tuple[str, str, float]
         sock.close()
         latency = (time.time() - start) * 1000
         return "OK", f"Connected ({latency:.1f}ms)", latency
-    except socket.timeout:
-        return "CRITICAL", f"Connection timeout ({timeout}s)", 0
-    except ConnectionRefusedError:
-        return "CRITICAL", "Connection refused", 0
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "CRITICAL", str(e), 0
 
 
+@retry_on_transient()
 def check_certificate_expiry(host: str, port: int = 443) -> Tuple[str, str, int]:
     try:
         ctx = ssl.create_default_context()
@@ -127,10 +160,13 @@ def check_certificate_expiry(host: str, port: int = 443) -> Tuple[str, str, int]
                     return "WARNING", f"Certificate expires in {days_left} days", days_left
                 else:
                     return "CRITICAL", f"Certificate expires in {days_left} days", days_left
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "WARNING", f"Cannot check: {e}", 0
 
 
+@retry_on_transient()
 def check_disk_usage(path: str = "/") -> Tuple[str, str, float]:
     try:
         stat = os.statvfs(path)
@@ -145,10 +181,13 @@ def check_disk_usage(path: str = "/") -> Tuple[str, str, float]:
             return "WARNING", f"{pct:.1f}% used ({used // (1024**3)}GB/{total // (1024**3)}GB)", pct
         else:
             return "CRITICAL", f"{pct:.1f}% used ({used // (1024**3)}GB/{total // (1024**3)}GB)", pct
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "WARNING", f"Cannot check: {e}", 0
 
 
+@retry_on_transient()
 def check_memory_usage() -> Tuple[str, str, float]:
     try:
         with open("/proc/meminfo") as f:
@@ -174,10 +213,13 @@ def check_memory_usage() -> Tuple[str, str, float]:
             return "WARNING", f"{pct:.1f}% used", pct
         else:
             return "CRITICAL", f"{pct:.1f}% used", pct
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "WARNING", f"Cannot check: {e}", 0
 
 
+@retry_on_transient()
 def check_load_average() -> Tuple[str, str, float]:
     try:
         with open("/proc/loadavg") as f:
@@ -192,6 +234,8 @@ def check_load_average() -> Tuple[str, str, float]:
                 return "WARNING", f"Load: {load} ({load_pct:.0f}% of {cpu_count} cores)", load
             else:
                 return "CRITICAL", f"Load: {load} ({load_pct:.0f}% of {cpu_count} cores)", load
+    except TRANSIENT_EXCEPTIONS:
+        raise
     except Exception as e:
         return "WARNING", f"Cannot check: {e}", 0
 
